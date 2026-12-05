@@ -15,16 +15,22 @@
 //
 // The full license text is available in LICENSE.
 use regex_automata::meta::Regex as MetaRegex;
-use regex_syntax::hir::Hir;
+use regex_syntax::hir::{Hir, HirKind, Look};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Clone)]
 pub struct CompiledRegex {
     source: Arc<str>,
     hir: Arc<Hir>,
-    matcher: MetaRegex,
+    matcher: Matcher,
+}
+
+#[derive(Clone)]
+enum Matcher {
+    Prefix(Arc<str>),
+    Regex(MetaRegex),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -38,9 +44,14 @@ impl CompiledRegex {
     pub fn new(pattern: &str) -> Result<Self, RegexError> {
         let hir = regex_syntax::parse(&full_term_regex_pattern(pattern))
             .map_err(|err| RegexError::new(pattern, err.to_string()))?;
-        let matcher = MetaRegex::builder()
-            .build_from_hir(&hir)
-            .map_err(|err| RegexError::new(pattern, err.to_string()))?;
+        let matcher = match literal_prefix(&hir) {
+            Some(prefix) => Matcher::Prefix(Arc::from(prefix)),
+            None => Matcher::Regex(
+                MetaRegex::builder()
+                    .build_from_hir(&hir)
+                    .map_err(|err| RegexError::new(pattern, err.to_string()))?,
+            ),
+        };
         Ok(Self {
             source: Arc::from(pattern),
             hir: Arc::new(hir),
@@ -57,29 +68,26 @@ impl CompiledRegex {
     }
 
     pub fn is_match(&self, haystack: &str) -> bool {
-        self.matcher.is_match(haystack)
+        match &self.matcher {
+            Matcher::Prefix(prefix) => haystack
+                .strip_prefix(prefix.as_ref())
+                .is_some_and(|suffix| !suffix.contains('\n')),
+            Matcher::Regex(matcher) => matcher.is_match(haystack),
+        }
     }
 
-    /// Returns the literal prefix when this pattern is exactly
-    /// `<literal>.*` — the shape the sub-tokenize pass emits for a
-    /// prefix wildcard like `foo*`. Matching such a pattern is equivalent
-    /// to a byte-prefix test, so callers can range-scan instead of
-    /// predicate-filtering. Any other shape returns `None`.
+    /// Returns a literal prefix when the parsed full-term pattern is exactly
+    /// a literal followed by zero or more non-newline Unicode scalars.
+    /// This is the shape emitted for prefix wildcards such as `foo*`.
+    ///
+    /// Inspecting the HIR preserves the meaning of escapes and flags. A
+    /// dictionary range scan may use the prefix to find candidates; `is_match`
+    /// additionally enforces the dot's exclusion of newlines in the suffix.
     pub fn pure_prefix(&self) -> Option<String> {
-        let body = self.source.strip_suffix(".*")?;
-        let mut prefix = String::with_capacity(body.len());
-        let mut chars = body.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => prefix.push(chars.next()?),
-                // A bare metacharacter means the body is not a plain literal.
-                '.' | '*' | '?' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$' => {
-                    return None;
-                }
-                _ => prefix.push(c),
-            }
+        match &self.matcher {
+            Matcher::Prefix(prefix) => Some(prefix.to_string()),
+            Matcher::Regex(_) => None,
         }
-        (!prefix.is_empty()).then_some(prefix)
     }
 }
 
@@ -118,6 +126,36 @@ impl fmt::Display for CompiledRegex {
     }
 }
 
+/// Recognize the parsed language, rather than unescaping regex source text.
+/// A literal prefix needs no automaton; all other patterns retain the normal
+/// regex engine, including dot-all, byte mode, classes and case folding.
+fn literal_prefix(hir: &Hir) -> Option<&str> {
+    let HirKind::Concat(parts) = hir.kind() else {
+        return None;
+    };
+    let [start, literal, repetition, end] = parts.as_slice() else {
+        return None;
+    };
+    if !matches!(start.kind(), HirKind::Look(Look::Start))
+        || !matches!(end.kind(), HirKind::Look(Look::End))
+    {
+        return None;
+    }
+    let HirKind::Literal(literal) = literal.kind() else {
+        return None;
+    };
+    let HirKind::Repetition(repetition) = repetition.kind() else {
+        return None;
+    };
+    static DOT: LazyLock<Hir> = LazyLock::new(|| regex_syntax::parse(".").unwrap());
+    if repetition.min != 0 || repetition.max.is_some() || repetition.sub.as_ref() != &*DOT {
+        return None;
+    }
+    std::str::from_utf8(&literal.0)
+        .ok()
+        .filter(|prefix| !prefix.is_empty())
+}
+
 fn full_term_regex_pattern(pattern: &str) -> String {
     format!(r"\A(?:{pattern})\z")
 }
@@ -146,5 +184,74 @@ mod tests {
         assert_eq!(prefix(".*foo"), None);
         assert_eq!(prefix(".*"), None); // empty prefix
         assert_eq!(prefix("fo?o.*"), None);
+    }
+
+    #[test]
+    fn pure_prefix_does_not_treat_regex_escapes_as_literal_characters() {
+        let prefix = |pattern: &str| CompiledRegex::new(pattern).unwrap().pure_prefix();
+        assert_eq!(prefix(r"\d.*"), None);
+        assert_eq!(prefix(r"\w.*"), None);
+        assert_eq!(prefix(r"\p{L}.*"), None);
+        assert_eq!(prefix(r"\x66oo.*"), Some("foo".into()));
+        assert_eq!(prefix(r"\u0066oo.*"), Some("foo".into()));
+        assert_eq!(prefix(r"foo\n.*"), Some("foo\n".into()));
+    }
+
+    #[test]
+    fn prefix_matching_preserves_the_full_regex_language() {
+        let patterns = [
+            "foo.*",
+            r"foo\.bar.*",
+            r"foo\+bar.*",
+            r"foo\\bar.*",
+            r"\x66oo.*",
+            r"foo\n.*",
+            "café.*",
+            "👩‍💻.*",
+            "foo.*?",
+            "(?i)foo.*",
+            "(?s)foo.*",
+            r"(?-u:foo[a-z]*)",
+            r"\d.*",
+            r"\w.*",
+            r"\p{L}.*",
+            "foo.*bar.*",
+            ".*",
+            "(?:foo).*",
+            "(foo).*",
+        ];
+        let terms = [
+            "",
+            "foo",
+            "foobar",
+            "xfoo",
+            "foo.bar",
+            "foo+bar",
+            r"foo\bar",
+            "foo\n",
+            "foo\nbar",
+            "foo\rbar",
+            "foo\u{2028}bar",
+            "foo\u{0}",
+            "foo🍺",
+            "foo\n🍺",
+            "FOO",
+            "123",
+            "café",
+            "café🍺",
+            "👩‍💻xyz",
+        ];
+        for pattern in patterns {
+            let compiled = CompiledRegex::new(pattern).unwrap();
+            let reference =
+                regex_automata::meta::Regex::new(&super::full_term_regex_pattern(pattern)).unwrap();
+            for term in terms {
+                assert_eq!(
+                    compiled.is_match(term),
+                    reference.is_match(term),
+                    "{pattern:?} on {term:?}"
+                );
+            }
+        }
     }
 }
